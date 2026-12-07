@@ -11,8 +11,11 @@
 // 出す・出さないは、置く側がスイッチで決める。そのうえで、サーバーの応答で決まる：
 // - API が enabled:false を返したとき（スイッチ OFF・止める設定・商品モード・環境の設定が無い）は、何も出さない。
 // - 「AIコーチが読んでいます」と出すのは、サーバーが「返してよい人で、返信がまだ無い」と答えたときだけ
-//   （先に、作らずに確かめる呼び出しをする）。受け取らない設定の人や、設計図が確認前の人の画面に、
+//   （作らずに確かめる呼び出しの返事で決める）。受け取らない設定の人や、設計図が確認前の人の画面に、
 //   AI が記入を読んでいるかのような表示を出さない。
+// - 夕方の記入を保存した直後の画面（CoachReplyPanel の afterSave）だけは、確かめる呼び出しの返事を待たずに、
+//   作る呼び出しも送る（返事の前に画面を離れても、返信が作られるように。流れは runCoachReplyPanel）。
+//   作ってよいかは、サーバーが決める。表示の決まりは、上と同じ。
 // 文言は coach-reply.ts の COACH_TERMS。
 
 import Link from "next/link";
@@ -116,7 +119,8 @@ export function CoachReplyFailed({ onRetry }: { onRetry?: () => void }) {
 /** 一覧が空のときの案内を出し分けるための、本人の状態。 */
 export type CoachEmptyReason = "no_profile" | "opted_out" | null;
 
-type EnsureResult =
+/** /api/coach-reply（POST）の応答を、画面で使う形にしたもの。ok: false = 通信できなかった・サーバーが失敗を返した。 */
+export type EnsureResult =
   | {
       ok: true;
       enabled: boolean;
@@ -128,16 +132,23 @@ type EnsureResult =
   | { ok: false };
 
 /**
+ * /api/coach-reply（POST）に送る内容。
  * check: true = 確かめるだけ（サーバーは作らない。AI を呼ばない）。
- * check: false = 返信がまだ無ければ、作ってもらう。
+ * check: false = 返信がまだ無ければ、作ってもらう。この呼び出しは、送ったあとに画面を離れても
+ * （ページを閉じる・ほかのページへ移る）、ブラウザが取り消さないようにする（keepalive）。
  */
+export function coachReplyRequestInit(token: string, check: boolean): RequestInit {
+  return {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(check ? { token, check: true } : { token }),
+    ...(check ? {} : { keepalive: true }),
+  };
+}
+
 async function requestCoachReply(token: string, check: boolean): Promise<EnsureResult> {
   try {
-    const res = await fetch("/api/coach-reply", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(check ? { token, check: true } : { token }),
-    });
+    const res = await fetch("/api/coach-reply", coachReplyRequestInit(token, check));
     if (!res.ok) return { ok: false };
     const data = (await res.json()) as {
       enabled?: boolean;
@@ -158,7 +169,7 @@ async function requestCoachReply(token: string, check: boolean): Promise<EnsureR
   }
 }
 
-type PanelState =
+export type CoachPanelState =
   /** 返してよい人かを、確かめているあいだ。何も出さない。 */
   | { phase: "checking" }
   /** 返してよい人で、返信を作ってもらっているあいだ。 */
@@ -167,63 +178,119 @@ type PanelState =
   | { phase: "failed" }
   | { phase: "hidden" };
 
+/** 作る呼び出しの結果から、出すものを決める。 */
+function panelStateAfterMake(made: EnsureResult): CoachPanelState {
+  if (!made.ok) return { phase: "failed" };
+  if (made.enabled && made.view.state !== "none") return { phase: "shown", view: made.view };
+  return { phase: "hidden" };
+}
+
+/**
+ * 完了の画面の枠（CoachReplyPanel）の流れ。通信と、表示の切り替えは、引数で受け取る
+ * （DOM なしで確かめられるように。テスト: CoachReply.test.tsx）。
+ *
+ * afterSave: false ＝ まず確かめる。返してよい人（設計図を確定していて、受け取らない設定にしていない人）で、
+ *   返信がまだ無いときにだけ、作る呼び出しを送る。
+ * afterSave: true ＝ 夕方の記入を保存した直後の画面。確かめる呼び出しの返事を待たずに、作る呼び出しも送る。
+ *   返事を待ってから送る作りでは、返事が来る前に画面を離れた人の返信が、作られなかった（作る呼び出しが、
+ *   送られないままになる）。先に送っておけば、画面を離れても、サーバーが返信を作る（本人は「FB」のタブで読める）。
+ *   - 作ってよいかは、これまでと同じく、サーバーが決める（ensureCoachReply。受け取らない設定の人・
+ *     設計図が確認前の人の記入では、AI を呼ばない）。
+ *   - 「AIコーチが読んでいます」「作れませんでした」と出すのは、これまでと同じく、確かめる呼び出しが
+ *     「返してよい人で、返信がまだ無い」と答えたときだけ。答えが来るまでは、何も出さない。
+ */
+export async function runCoachReplyPanel(args: {
+  afterSave: boolean;
+  /** check: true = 確かめるだけの呼び出し。false = 作る呼び出し。失敗は { ok: false } で返す（例外にしない）。 */
+  request: (check: boolean) => Promise<EnsureResult>;
+  /** 画面を離れたか。離れたあとは、表示を切り替えない。 */
+  isCancelled: () => boolean;
+  show: (state: CoachPanelState) => void;
+}): Promise<void> {
+  const { afterSave, request, isCancelled, show } = args;
+  // 保存の直後は、確かめる呼び出しの返事を待たずに、作る呼び出しを送っておく（結果は、下で受け取る）。
+  const making = afterSave ? request(false) : null;
+
+  const checked = await request(true);
+  if (isCancelled()) return;
+
+  if (!checked.ok) {
+    // 確かめられなかった（返してよい人かどうかが、分からない）。「読んでいます」「作れませんでした」は出さない。
+    // 作る呼び出しを送ってあるときは、返信が返ってきたときにだけ、その返信を出す。
+    if (making === null) {
+      show({ phase: "hidden" });
+      return;
+    }
+    const after = panelStateAfterMake(await making);
+    if (isCancelled()) return;
+    show(after.phase === "shown" ? after : { phase: "hidden" });
+    return;
+  }
+  if (!checked.enabled) {
+    show({ phase: "hidden" });
+    return;
+  }
+  if (checked.view.state !== "none") {
+    show({ phase: "shown", view: checked.view });
+    return;
+  }
+  if (!checked.willGenerate) {
+    show({ phase: "hidden" });
+    return;
+  }
+
+  // 返してよい人で、返信がまだ無い。
+  show({ phase: "generating" });
+  const made = await (making ?? request(false));
+  if (isCancelled()) return;
+  show(panelStateAfterMake(made));
+}
+
 /**
  * 完了の画面に置く。その日の記入への返信を出す。まだ無ければ、作ってもらう。
  *
- * まず確かめるだけの呼び出しをし、返してよい人（設計図を確定していて、受け取らない設定にしていない人）で、
+ * 確かめるだけの呼び出しをし、返してよい人（設計図を確定していて、受け取らない設定にしていない人）で、
  * 返信がまだ無いときにだけ「AIコーチが読んでいます」と出して、作ってもらう。受け取らない設定の人や、
- * 設計図が確認前の人の画面には、確かめているあいだも、何も出さない。
+ * 設計図が確認前の人の画面には、確かめているあいだも、何も出さない。流れは runCoachReplyPanel。
  */
 export function CoachReplyPanel({
   token,
   className,
+  afterSave = false,
 }: {
   token: string;
   /** 出すものがあるときにだけ付ける、外側の余白など（何も出さないときに、空の余白を残さない）。 */
   className?: string;
+  /**
+   * 夕方の記入を保存した直後の画面で true にする。確かめる呼び出しの返事を待たずに、作る呼び出しも送る
+   * （返事の前に画面を離れても、返信が作られるように）。出すものの決まりは、false のときと同じ。
+   */
+  afterSave?: boolean;
 }) {
-  const [state, setState] = useState<PanelState>({ phase: "checking" });
-
-  const generate = useCallback(
-    async (isCancelled: () => boolean) => {
-      setState({ phase: "generating" });
-      const made = await requestCoachReply(token, false);
-      if (isCancelled()) return;
-      if (!made.ok) setState({ phase: "failed" });
-      else if (made.enabled && made.view.state !== "none") setState({ phase: "shown", view: made.view });
-      else setState({ phase: "hidden" });
-    },
-    [token]
-  );
+  const [state, setState] = useState<CoachPanelState>({ phase: "checking" });
 
   useEffect(() => {
     let cancelled = false;
-    (async () => {
-      const checked = await requestCoachReply(token, true);
-      if (cancelled) return;
-      // 確かめられなかったときは、何も出さない（返してよい人かどうかが分からないまま、表示を出さない）。
-      if (!checked.ok || !checked.enabled) {
-        setState({ phase: "hidden" });
-        return;
-      }
-      if (checked.view.state !== "none") {
-        setState({ phase: "shown", view: checked.view });
-        return;
-      }
-      if (!checked.willGenerate) {
-        setState({ phase: "hidden" });
-        return;
-      }
-      await generate(() => cancelled);
-    })();
+    void runCoachReplyPanel({
+      afterSave,
+      request: (check) => requestCoachReply(token, check),
+      isCancelled: () => cancelled,
+      show: setState,
+    });
     return () => {
       cancelled = true;
     };
-  }, [token, generate]);
+  }, [token, afterSave]);
+
+  // 「作れませんでした」のあとの「もう一度」。作る呼び出しを、送り直す。
+  const retry = useCallback(async () => {
+    setState({ phase: "generating" });
+    setState(panelStateAfterMake(await requestCoachReply(token, false)));
+  }, [token]);
 
   let content: JSX.Element | null = null;
   if (state.phase === "generating") content = <CoachReplyReading />;
-  else if (state.phase === "failed") content = <CoachReplyFailed onRetry={() => generate(() => false)} />;
+  else if (state.phase === "failed") content = <CoachReplyFailed onRetry={() => void retry()} />;
   else if (state.phase === "shown") content = <CoachReplyCard view={state.view} />;
   if (content === null) return null;
   return className ? <div className={className}>{content}</div> : content;

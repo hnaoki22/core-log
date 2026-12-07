@@ -87,7 +87,8 @@ export type EnsureCoachReplyResult =
       reason?: CoachIneligibleReason;
       /**
        * 確かめるだけの呼び出し（checkOnly）で、このあと作ることになるか。
-       * true のときだけ、画面は「AIコーチが読んでいます」と出して、作る呼び出しをする。
+       * true のときだけ、画面は「AIコーチが読んでいます」と出す。作る呼び出しは、この返事のあとに送る
+       * （夕方の記入を保存した直後の画面だけは、この返事を待たずに、送ってある）。
        */
       willGenerate?: boolean;
       /**
