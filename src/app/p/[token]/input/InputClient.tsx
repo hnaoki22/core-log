@@ -450,7 +450,8 @@ export default function InputPage({ token, initialData }: Props) {
             </p>
           )}
           {!durationLabel && <div className="mb-8" />}
-          {useCoachReply && !isMorning && <CoachReplyPanel token={token} className="mb-8" />}
+          {/* 夕方の記入を保存した直後。確かめる呼び出しの返事を待たずに、作る呼び出しも送る（afterSave）。 */}
+          {useCoachReply && !isMorning && <CoachReplyPanel token={token} className="mb-8" afterSave />}
           <button
             onClick={() => router.push(`/p/${token}`)}
             className="btn-primary w-full py-3.5 text-sm"

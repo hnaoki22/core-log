@@ -169,8 +169,10 @@ export async function POST(req: NextRequest) {
     const me = await resolveParticipant(body.token);
     if (!me) return NextResponse.json({ error: "Unauthorized" }, { status: 401, headers: NO_STORE });
 
-    // check: true = 確かめるだけ（作らない。AI を呼ばない）。画面は、まずこれを呼び、willGenerate のときだけ
-    // 「AIコーチが読んでいます」と出して、作る呼び出し（check なし）をする。
+    // check: true = 確かめるだけ（作らない。AI を呼ばない）。画面は、この返事が willGenerate のときだけ
+    // 「AIコーチが読んでいます」と出す。作る呼び出し（check なし）は、その返事を受けてから送る。
+    // 夕方の記入を保存した直後の画面だけは、返事を待たずに、作る呼び出しも送ってくる
+    // （返事の前に画面を離れた人の返信も、作られるように）。作ってよいかは、どの呼び出しでも、下の ensureCoachReply が決める。
     const checkOnly = body.check === true;
 
     // 回数の制限は、作る呼び出しにだけ掛ける（確かめるだけの呼び出しは、AI を呼ばない）。
